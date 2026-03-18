@@ -1,14 +1,19 @@
 [package]
-name = "xilem_p2p"
+name = "yoink"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+gpui = { version = "0.2.2" }
 libp2p = { version = "0.56.0", features = ["gossipsub", "macros", "mdns", "tcp", "noise", "tokio", "yamux", "quic"] }
-serde = "1.0.228"
-serde_json = "1.0.149"
-thiserror = "2.0.18"
-tokio = { version =  "1.49.0", features = ["full"] }
-tracing-subscriber = "0.3.22"
-xilem = "0.4.0"
-xilem_core = "0.4.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1.10"
+
+[profile.release]
+strip = true
+lto = true
