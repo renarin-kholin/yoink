@@ -5,6 +5,7 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
     yamux,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -27,7 +28,13 @@ pub enum P2pError {
     Transport(String),
 }
 
+#[derive(Clone)]
+pub struct P2pServiceConfig {
+    pub username: String,
+}
+
 pub struct P2pService {
+    pub config: P2pServiceConfig,
     command_tx: mpsc::UnboundedSender<P2pCommand>,
     event_rx: mpsc::UnboundedReceiver<P2pEvent>,
 }
@@ -44,12 +51,17 @@ pub enum P2pEvent {
     PeerConnected(String),
     PeerDisconnected(String),
     Listening(Vec<String>),
+    PeerJoined { peer_id: String, username: String },
 }
 
 impl P2pService {
-    pub fn new() -> Result<Self, P2pError> {
+    pub fn new(username: String) -> Result<Self, P2pError> {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let config = P2pServiceConfig {
+            username: username.clone(),
+        };
 
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -58,13 +70,14 @@ impl P2pService {
                 .expect("Failed to create runtime");
 
             rt.block_on(async move {
-                if let Err(e) = run_p2p(command_rx, event_tx).await {
+                if let Err(e) = run_p2p(command_rx, event_tx, username).await {
                     tracing::error!("P2P error: {}", e);
                 }
             });
         });
 
         Ok(Self {
+            config,
             command_tx,
             event_rx,
         })
@@ -89,9 +102,24 @@ struct ChatBehavior {
 
 const TOPIC: &str = "yoink-chat";
 
+#[derive(Serialize, Deserialize)]
+enum ChatMessage {
+    UserMessage {
+        content: String,
+        sender_name: String,
+    },
+    Join {
+        username: String,
+    },
+    Leave {
+        username: String,
+    },
+}
+
 async fn run_p2p(
     mut command_rx: mpsc::UnboundedReceiver<P2pCommand>,
     event_tx: mpsc::UnboundedSender<P2pEvent>,
+    username: String,
 ) -> Result<(), P2pError> {
     let mut swarm = libp2p::SwarmBuilder::with_new_identity()
         .with_tokio()
@@ -103,7 +131,7 @@ async fn run_p2p(
         .with_quic()
         .with_behaviour(|key| {
             let gossipsub_config = gossipsub::ConfigBuilder::default()
-                .heartbeat_interval(Duration::from_secs(10))
+                .heartbeat_interval(Duration::from_secs(1))
                 .validation_mode(gossipsub::ValidationMode::Strict)
                 .message_id_fn(|msg: &gossipsub::Message| {
                     let mut s = DefaultHasher::new();
@@ -135,33 +163,54 @@ async fn run_p2p(
         .map_err(|e| P2pError::Behaviour(e.to_string()))?;
 
     swarm
-        .listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse()?)
+        .listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap())
         .map_err(|e| P2pError::Transport(e.to_string()))?;
     swarm
-        .listen_on("/ip4/0.0.0.0/tcp/0".parse()?)
+        .listen_on("/ip4/0.0.0.0/tcp/0".parse().unwrap())
         .map_err(|e| P2pError::Transport(e.to_string()))?;
+
+    let local_peer_id = swarm.local_peer_id().to_string();
+    tracing::info!("Local peer ID: {}", local_peer_id);
+
+    let join_msg = ChatMessage::Join {
+        username: username.clone(),
+    };
+    let data = serde_json::to_vec(&join_msg).unwrap();
+    tracing::info!("Broadcasting join message for user: {}", username);
+    let _ = swarm.behaviour_mut().gossipsub.publish(topic.clone(), data);
 
     loop {
         tokio::select! {
             Some(cmd) = command_rx.recv() => {
                 match cmd {
                     P2pCommand::SendMessage(content) => {
-                        let msg = Message::from_me(content);
-                        let data = serde_json::to_vec(&msg)?;
+                        let msg = ChatMessage::UserMessage {
+                            content,
+                            sender_name: username.clone(),
+                        };
+                        let data = serde_json::to_vec(&msg).unwrap();
                         if let Err(e) = swarm.behaviour_mut().gossipsub.publish(topic.clone(), data) {
                             tracing::error!("Publish error: {:?}", e);
                         }
                     }
-                    P2pCommand::Shutdown => break,
+                    P2pCommand::Shutdown => {
+                        let leave_msg = ChatMessage::Leave {
+                            username: username.clone(),
+                        };
+                        let data = serde_json::to_vec(&leave_msg).unwrap();
+                        let _ = swarm.behaviour_mut().gossipsub.publish(topic.clone(), data);
+                        break;
+                    }
                 }
             }
             event = swarm.select_next_some() => {
                 match event {
                     SwarmEvent::Behaviour(ChatBehaviorEvent::Mdns(mdns::Event::Discovered(list))) => {
                         for (peer_id, _) in list {
-                            tracing::info!("Discovered peer: {}", peer_id);
+                            tracing::info!("Discovered peer via mdns: {}", peer_id);
                             swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
-                            let _ = event_tx.send(P2pEvent::PeerConnected(peer_id.to_string()));
+                            let sent = event_tx.send(P2pEvent::PeerConnected(peer_id.to_string())).is_ok();
+                            tracing::debug!("PeerConnected event sent: {}", sent);
                         }
                     }
                     SwarmEvent::Behaviour(ChatBehaviorEvent::Mdns(mdns::Event::Expired(list))) => {
@@ -176,9 +225,35 @@ async fn run_p2p(
                         message,
                         ..
                     })) => {
-                        if let Ok(msg) = serde_json::from_slice::<Message>(&message.data) {
-                            let peer_msg = Message::from_peer(peer_id.to_string(), msg.content);
-                            let _ = event_tx.send(P2pEvent::MessageReceived(peer_msg));
+                        if let Ok(chat_msg) = serde_json::from_slice::<ChatMessage>(&message.data) {
+                            match chat_msg {
+                                ChatMessage::UserMessage { content, sender_name } => {
+                                    if sender_name != username {
+                                        let msg = Message::from_peer(sender_name, peer_id.to_string(), content);
+                                        let _ = event_tx.send(P2pEvent::MessageReceived(msg));
+                                    }
+                                }
+                                ChatMessage::Join { username: join_username } => {
+                                    let peer_id_str = peer_id.to_string();
+                                    if peer_id_str != local_peer_id {
+                                        tracing::info!("Received join from peer: {} ({})", join_username, peer_id_str);
+                                        let msg = Message::join(join_username.clone(), peer_id_str.clone());
+                                        let peer_joined_sent = event_tx.send(P2pEvent::PeerJoined {
+                                            peer_id: peer_id_str.clone(),
+                                            username: join_username.clone(),
+                                        }).is_ok();
+                                        let msg_sent = event_tx.send(P2pEvent::MessageReceived(msg)).is_ok();
+                                        tracing::debug!("PeerJoined sent: {}, MessageReceived sent: {}", peer_joined_sent, msg_sent);
+                                    }
+                                }
+                                ChatMessage::Leave { username: leave_username } => {
+                                    let peer_id_str = peer_id.to_string();
+                                    if peer_id_str != local_peer_id {
+                                        let msg = Message::leave(leave_username, peer_id_str);
+                                        let _ = event_tx.send(P2pEvent::MessageReceived(msg));
+                                    }
+                                }
+                            }
                         }
                     }
                     SwarmEvent::NewListenAddr { address, .. } => {

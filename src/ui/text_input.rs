@@ -1,11 +1,12 @@
-use std::ops::Range;
 use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InteractiveElement, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point,
-    Render, ShapedLine, SharedString, Styled, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, div, fill, hsla, point, px, relative, rgb, rgba, blue, size,
+    App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine,
+    SharedString, Style, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, blue,
+    div, fill, hsla, point, px, relative, rgb, rgba, size,
 };
+use std::ops::Range;
 use unicode_segmentation::*;
 
 actions!(
@@ -40,11 +41,29 @@ pub struct ChatTextInput {
 }
 
 impl ChatTextInput {
+    pub fn init(cx: &mut App) {
+        cx.bind_keys([
+            KeyBinding::new("backspace", Backspace, Some("ChatTextInput")),
+            KeyBinding::new("delete", Delete, Some("ChatTextInput")),
+            KeyBinding::new("left", Left, Some("ChatTextInput")),
+            KeyBinding::new("right", Right, Some("ChatTextInput")),
+            KeyBinding::new("shift-left", SelectLeft, Some("ChatTextInput")),
+            KeyBinding::new("shift-right", SelectRight, Some("ChatTextInput")),
+            KeyBinding::new("cmd-a", SelectAll, Some("ChatTextInput")),
+            KeyBinding::new("home", Home, Some("ChatTextInput")),
+            KeyBinding::new("end", End, Some("ChatTextInput")),
+        ]);
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_placeholder(cx, "Type your message...")
+    }
+
+    pub fn with_placeholder(cx: &mut Context<Self>, placeholder: &str) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
-            placeholder: "Type your message...".into(),
+            placeholder: placeholder.to_string().into(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -57,7 +76,7 @@ impl ChatTextInput {
     pub fn value(&self) -> &str {
         &self.content
     }
-    
+
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
     }
@@ -151,6 +170,7 @@ impl ChatTextInput {
             ));
         }
     }
+
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -552,12 +572,8 @@ impl Element for ChatTextElement {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(
-            bounds.origin,
-            window.line_height(),
-            window,
-            cx,
-        ).unwrap();
+        line.paint(bounds.origin, window.line_height(), window, cx)
+            .unwrap();
 
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
@@ -575,14 +591,13 @@ impl Element for ChatTextElement {
 impl Render for ChatTextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let input_entity = cx.entity().clone();
-        
+
         div()
             .id("chat-input-container")
             .flex_1()
             .h_8()
             .min_w(px(200.0))
             .bg(rgb(0x2d2d2d))
-            .rounded_md()
             .border_1()
             .border_color(rgb(0x3e4451))
             .flex()
@@ -608,7 +623,9 @@ impl Render for ChatTextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .text_color(rgb(0xabb2bf))
-            .child(ChatTextElement { input: input_entity })
+            .child(ChatTextElement {
+                input: input_entity,
+            })
     }
 }
 
@@ -625,6 +642,11 @@ pub struct ChatTextInputView {
 impl ChatTextInputView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| ChatTextInput::new(cx));
+        Self { input }
+    }
+
+    pub fn with_placeholder(cx: &mut Context<Self>, placeholder: &str) -> Self {
+        let input = cx.new(|cx| ChatTextInput::with_placeholder(cx, placeholder));
         Self { input }
     }
 

@@ -2,6 +2,7 @@ mod network;
 mod state;
 mod ui;
 
+use crate::ui::text_input::ChatTextInput;
 use crate::ui::AppState;
 use gpui::*;
 use tracing_subscriber::EnvFilter;
@@ -12,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .try_init();
 
     Application::new().run(|cx: &mut App| {
+        ChatTextInput::init(cx);
         let bounds = Bounds::centered(None, size(px(600.0), px(800.0)), cx);
 
         cx.open_window(
